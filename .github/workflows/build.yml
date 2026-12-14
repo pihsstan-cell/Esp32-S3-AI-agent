@@ -19,13 +19,29 @@ jobs:
           python-version: '3.11'
 
       - name: Install PlatformIO
-        run: pip install --upgrade pip platformio
+        run: pip install --upgrade pip platformio esptool
 
       - name: Build firmware
         run: pio run
+
+      - name: Merge binaries for 0x0 flashing
+        run: |
+          BUILD_DIR=$(find .pio/build -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          esptool.py --chip esp32s3 merge_bin \
+            -o "$BUILD_DIR/merged_firmware.bin" \
+            --flash_mode dio \
+            --flash_size 8MB \
+            0x0 "$BUILD_DIR/bootloader.bin" \
+            0x8000 "$BUILD_DIR/partitions.bin" \
+            0x10000 "$BUILD_DIR/firmware.bin"
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
           name: esp32s3-firmware
-          path: .pio/build/*/firmware.bin
+          path: |
+            .pio/build/*/merged_firmware.bin
+            .pio/build/*/bootloader.bin
+            .pio/build/*/partitions.bin
+            .pio/build/*/firmware.bin
+            

@@ -5,7 +5,7 @@
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
-#include <driver/i2s.h>
+#include <driver/i2s_std.h>
 #include <TFT_eSPI.h>
 #include <Audio.h>
 #include "mbedtls/base64.h"
@@ -14,10 +14,9 @@
 
 static constexpr int PIN_BTN = 14;
 
-static constexpr int I2S_MIC_WS  = 4;
-static constexpr int I2S_MIC_SCK = 5;
-static constexpr int I2S_MIC_SD  = 6;
-static constexpr i2s_port_t I2S_MIC_PORT = I2S_NUM_0;
+static constexpr gpio_num_t I2S_MIC_WS  = GPIO_NUM_4;
+static constexpr gpio_num_t I2S_MIC_SCK = GPIO_NUM_5;
+static constexpr gpio_num_t I2S_MIC_SD  = GPIO_NUM_6;
 
 static constexpr int I2S_SPK_DIN  = 7;
 static constexpr int I2S_SPK_BCLK = 15;
@@ -55,6 +54,7 @@ Preferences prefs;
 WiFiManager wm;
 WiFiManagerParameter custom_api_key("gemini_key", "Gemini API Key", "", 128);
 
+i2s_chan_handle_t micRxHandle = nullptr;
 uint8_t* wavBuffer = nullptr;
 size_t currentWavSize = 0;
 String geminiApiKey = "";
@@ -425,28 +425,29 @@ void writeWavHeader(uint8_t* header, uint32_t pcmDataBytes) {
 }
 
 void initMicI2S() {
-  i2s_config_t cfg = {};
-  cfg.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX);
-  cfg.sample_rate = SAMPLE_RATE;
-  cfg.bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT;
-  cfg.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT;
-  cfg.communication_format = I2S_COMM_FORMAT_STAND_I2S;
-  cfg.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
-  cfg.dma_buf_count = 8;
-  cfg.dma_buf_len = 256;
-  cfg.use_apll = false;
-  cfg.tx_desc_auto_clear = false;
-  cfg.fixed_mclk = 0;
+  i2s_chan_config_t chanCfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+  chanCfg.dma_desc_num = 8;
+  chanCfg.dma_frame_num = 256;
+  if (i2s_new_channel(&chanCfg, nullptr, &micRxHandle) != ESP_OK) {
+    return;
+  }
 
-  i2s_pin_config_t pins = {};
-  pins.bck_io_num = I2S_MIC_SCK;
-  pins.ws_io_num = I2S_MIC_WS;
-  pins.data_out_num = I2S_PIN_NO_CHANGE;
-  pins.data_in_num = I2S_MIC_SD;
+  i2s_std_config_t stdCfg = {};
+  stdCfg.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE);
+  stdCfg.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO);
+  stdCfg.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
+  stdCfg.gpio_cfg.mclk = I2S_GPIO_UNUSED;
+  stdCfg.gpio_cfg.bclk = I2S_MIC_SCK;
+  stdCfg.gpio_cfg.ws = I2S_MIC_WS;
+  stdCfg.gpio_cfg.dout = I2S_GPIO_UNUSED;
+  stdCfg.gpio_cfg.din = I2S_MIC_SD;
+  stdCfg.gpio_cfg.invert_flags.mclk_inv = false;
+  stdCfg.gpio_cfg.invert_flags.bclk_inv = false;
+  stdCfg.gpio_cfg.invert_flags.ws_inv = false;
 
-  i2s_driver_install(I2S_MIC_PORT, &cfg, 0, nullptr);
-  i2s_set_pin(I2S_MIC_PORT, &pins);
-  i2s_zero_dma_buffer(I2S_MIC_PORT);
+  if (i2s_channel_init_std_mode(micRxHandle, &stdCfg) == ESP_OK) {
+    i2s_channel_enable(micRxHandle);
+  }
 }
 
 void initSpeakerI2S() {
@@ -511,18 +512,17 @@ void setupWiFiAndConfig(bool forcePortal) {
 }
 
 void recordAudioToPSRAM() {
-  if (!wavBuffer) return;
+  if (!wavBuffer || !micRxHandle) return;
 
   viewingPages = false;
   showStatus("Rec...", "Speak now.\nRelease BTN", 1);
-  i2s_zero_dma_buffer(I2S_MIC_PORT);
 
   int32_t rawBuf[256];
   size_t pcmOffset = 0;
 
   while (digitalRead(PIN_BTN) == LOW && pcmOffset + 512 <= MAX_PCM_BYTES) {
     size_t bytesRead = 0;
-    esp_err_t err = i2s_read(I2S_MIC_PORT, rawBuf, sizeof(rawBuf), &bytesRead, portMAX_DELAY);
+    esp_err_t err = i2s_channel_read(micRxHandle, rawBuf, sizeof(rawBuf), &bytesRead, portMAX_DELAY);
     if (err == ESP_OK && bytesRead > 0) {
       size_t samples = bytesRead / sizeof(int32_t);
       int16_t* dst = reinterpret_cast<int16_t*>(wavBuffer + WAV_HEADER_SIZE + pcmOffset);
@@ -645,7 +645,3 @@ String askGeminiAudio(const uint8_t* wavData, size_t wavLen) {
   client.setTimeout(25);
 
   HTTPClient https;
-  String url = String("https://generativelanguage.googleapis.com/v1beta/models/") +
-               GEMINI_MODEL + ":generateContent?key=" + geminiApiKey;
-
-  if (!https.begin(client, url)) return "HTT

@@ -49,7 +49,7 @@ static constexpr int MAX_CHARS_ROW  = (SCREEN_W - MARGIN_X * 2) / CHAR_W_S2;
 static constexpr int LINES_PER_PAGE = (SCREEN_H - BODY_TOP_Y - 10) / LINE_H_S2;
 
 TFT_eSPI tft = TFT_eSPI();
-Audio audio(false, 3, I2S_NUM_1);
+Audio audio(I2S_NUM_1);
 Preferences prefs;
 WiFiManager wm;
 WiFiManagerParameter custom_api_key("gemini_key", "Gemini API Key", "", 128);
@@ -401,7 +401,6 @@ void showStatus(const String& title, const String& body, int colorMode = 0) {
   viewingPages = false;
   showPagedMessage(title, body, colorMode, false);
 }
-
 void writeWavHeader(uint8_t* header, uint32_t pcmDataBytes) {
   const uint32_t byteRate = SAMPLE_RATE * NUM_CHANNELS * (BITS_PER_SAMPLE / 8);
   const uint16_t blockAlign = NUM_CHANNELS * (BITS_PER_SAMPLE / 8);
@@ -645,3 +644,158 @@ String askGeminiAudio(const uint8_t* wavData, size_t wavLen) {
   client.setTimeout(25);
 
   HTTPClient https;
+  String url = String("https://generativelanguage.googleapis.com/v1beta/models/") +
+               GEMINI_MODEL + ":generateContent?key=" + geminiApiKey;
+
+  if (!https.begin(client, url)) return "HTTPS begin failed";
+  https.addHeader("Content-Type", "application/json");
+  https.setTimeout(25000);
+
+  int httpCode = https.POST(payload);
+  payload = "";
+
+  if (httpCode <= 0) {
+    String err = "HTTP err: " + https.errorToString(httpCode);
+    https.end();
+    return err;
+  }
+
+  String respBody = https.getString();
+  https.end();
+
+  if (httpCode != 200) {
+    return "API " + String(httpCode) + ": " + respBody.substring(0, 120);
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, respBody)) return "JSON parse error";
+
+  const char* replyText = doc["candidates"][0]["content"]["parts"][0]["text"];
+  if (!replyText) return "Empty AI response";
+  return applyDeviceCommands(String(replyText));
+}
+
+void speakText(const String& text) {
+  if (text.length() == 0) return;
+
+  String clean = text;
+  clean.replace('\n', ' ');
+  clean.replace('\r', ' ');
+  clean.trim();
+  if (clean.length() == 0) return;
+
+  static constexpr int MAX_CHUNK = 180;
+  int pos = 0;
+  int len = static_cast<int>(clean.length());
+
+  while (pos < len) {
+    while (pos < len && clean[pos] == ' ') pos++;
+    if (pos >= len) break;
+
+    int end = pos + MAX_CHUNK;
+    if (end >= len) {
+      end = len;
+    } else {
+      int spaceIdx = -1;
+      for (int i = end; i > pos; i--) {
+        if (clean[i] == ' ') {
+          spaceIdx = i;
+          break;
+        }
+      }
+      if (spaceIdx > pos) end = spaceIdx;
+    }
+
+    String chunk = clean.substring(pos, end);
+    chunk.trim();
+    pos = end;
+    if (chunk.length() == 0) continue;
+
+    if (!audio.connecttospeech(chunk.c_str(), TTS_LANG)) break;
+
+    bool interrupted = false;
+    while (audio.isRunning()) {
+      audio.loop();
+      if (digitalRead(PIN_BTN) == LOW) {
+        audio.stopSong();
+        interrupted = true;
+        break;
+      }
+      delay(1);
+    }
+    if (interrupted) break;
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+
+  pinMode(PIN_BTN, INPUT_PULLUP);
+  ledcAttach(PIN_TFT_BLK, PWM_FREQ, PWM_RES_BITS);
+
+  tft.init();
+  tft.setRotation(0);
+  loadDeviceSettings();
+  tft.fillScreen(colBg());
+
+  if (!psramFound()) {
+    showStatus("PSRAM Err", "PSRAM not found!", 1);
+    while (true) delay(1000);
+  }
+
+  wavBuffer = static_cast<uint8_t*>(ps_malloc(MAX_WAV_BYTES));
+  if (!wavBuffer) {
+    showStatus("Heap Err", "ps_malloc failed", 1);
+    while (true) delay(1000);
+  }
+
+  initMicI2S();
+  initSpeakerI2S();
+
+  bool bootPortal = (digitalRead(PIN_BTN) == LOW);
+  setupWiFiAndConfig(bootPortal);
+}
+
+void loop() {
+  audio.loop();
+
+  if (digitalRead(PIN_BTN) == LOW) {
+    delay(25);
+    if (digitalRead(PIN_BTN) == LOW) {
+      unsigned long pressStart = millis();
+
+      if (viewingPages) {
+        while (digitalRead(PIN_BTN) == LOW) {
+          if (millis() - pressStart > 4000) {
+            setupWiFiAndConfig(true);
+            return;
+          }
+          delay(10);
+        }
+
+        if (currentPage + 1 < totalPages) {
+          renderPage(currentPage + 1);
+        } else {
+          viewingPages = false;
+          showStatus("Ready", "Hold BTN to talk", 0);
+        }
+        return;
+      }
+
+      recordAudioToPSRAM();
+      unsigned long heldMs = millis() - pressStart;
+
+      if (heldMs > 4000) {
+        setupWiFiAndConfig(true);
+        return;
+      }
+
+      String answer = askGeminiAudio(wavBuffer, currentWavSize);
+      showPagedMessage("Gemini", answer, 0, true);
+      speakText(answer);
+    }
+  }
+
+  delay(10);
+}
